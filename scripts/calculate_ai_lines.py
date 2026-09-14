@@ -101,15 +101,44 @@ EXCLUDE_EXTENSIONS = {
     'png', 'jpg', 'jpeg', 'gif', 'svg', 'ico', 'zip', 'tar', 'gz', 'exe', 'dll'
 }
 
+# 明确要排除的锁定文件与自动生成文件名 (大小写不敏感)
+EXCLUDE_FILENAMES = {
+    'package-lock.json', 'pnpm-lock.yaml', 'yarn.lock', 'bun.lockb', 'bun.lock',
+    'npm-shrinkwrap.json', 'go.sum', 'go.work.sum', 'cargo.lock', 'composer.lock',
+    'podfile.lock', 'package.resolved', 'packages.lock.json', 'pubspec.lock',
+    'pipfile.lock', 'poetry.lock', 'uv.lock', 'pdm.lock', 'schema.rb'
+}
+
+# 明确要排除的目录与路径前缀
+EXCLUDE_PATHS = (
+    'vendor/', 'node_modules/', 'pods/', 'dist/', 'build/', 'target/', 'out/',
+    'third_party/', 'thirdparty/', 'extern/', '__snapshots__/', 'coverage/'
+)
+
 
 def is_code_file(filename: str) -> bool:
-    """判断文件名或路径是否属于代码文件"""
+    """判断文件名或路径是否属于有效代码文件"""
     if not filename or not isinstance(filename, str):
-
         return True  # 若无文件名，默认不排除，由后续逻辑决定
 
-    # 取最后一个点后面的扩展名
-    ext = filename.rstrip().split(".")[-1].lower() if "." in filename else ""
+    norm_path = filename.replace('\\', '/').strip().lstrip('/')
+    basename = norm_path.split('/')[-1].lower() if '/' in norm_path else norm_path.lower()
+
+    # 1. 排除锁定文件与文件名黑名单
+    if basename in EXCLUDE_FILENAMES:
+        return False
+
+    # 2. 排除目录黑名单
+    for p in EXCLUDE_PATHS:
+        if norm_path.lower().startswith(p) or f"/{p}" in norm_path.lower():
+            return False
+
+    # 3. 排除压缩混淆代码与 SourceMap
+    if basename.endswith('.min.js') or basename.endswith('.min.css') or basename.endswith('.map'):
+        return False
+
+    # 4. 取最后一个点后面的扩展名
+    ext = basename.split(".")[-1].lower() if "." in basename else ""
     
     if ext in EXCLUDE_EXTENSIONS:
         return False

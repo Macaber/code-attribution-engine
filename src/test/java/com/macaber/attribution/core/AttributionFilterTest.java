@@ -170,4 +170,150 @@ class AttributionFilterTest {
 
         assertFalse(filter.shouldFilter(file));
     }
+
+    @Test
+    void testShouldFilter_ExcludeFilenames_PackageLockJson() {
+        MergeFileDetail file = new MergeFileDetail();
+        file.setPath("package-lock.json");
+        file.setCode("{\"name\": \"test\", \"lockfileVersion\": 3}");
+        file.setDiff("@@ -1,3 +1,3 @@");
+
+        assertTrue(filter.shouldFilter(file), "package-lock.json should be filtered even though extension is json");
+    }
+
+    @Test
+    void testShouldFilter_ExcludeFilenames_GoSumAndNestedPath() {
+        MergeFileDetail file1 = new MergeFileDetail();
+        file1.setPath("go.sum");
+        file1.setCode("github.com/pkg/errors v0.9.1 h1:...");
+        file1.setDiff("@@ -0,0 +1,1 @@");
+        assertTrue(filter.shouldFilter(file1), "go.sum should be filtered");
+
+        MergeFileDetail file2 = new MergeFileDetail();
+        file2.setPath("frontend/web/package-lock.json");
+        file2.setCode("{\"lockfileVersion\": 2}");
+        file2.setDiff("diff");
+        assertTrue(filter.shouldFilter(file2), "nested package-lock.json should be filtered");
+
+        MergeFileDetail file3 = new MergeFileDetail();
+        file3.setPath("pnpm-lock.yaml");
+        file3.setCode("lockfileVersion: '6.0'");
+        file3.setDiff("diff");
+        assertTrue(filter.shouldFilter(file3), "pnpm-lock.yaml should be filtered even though extension is yaml");
+    }
+
+    @Test
+    void testShouldFilter_ExcludePaths() {
+        // vendor/
+        MergeFileDetail file1 = new MergeFileDetail();
+        file1.setPath("vendor/github.com/gin-gonic/gin/gin.go");
+        file1.setCode("package gin");
+        file1.setDiff("diff");
+        assertTrue(filter.shouldFilter(file1), "vendor path should be filtered");
+
+        // nested Pods/
+        MergeFileDetail file2 = new MergeFileDetail();
+        file2.setPath("ios/Pods/AFNetworking/AFNetworking.m");
+        file2.setCode("#import \"AFNetworking.h\"");
+        file2.setDiff("diff");
+        assertTrue(filter.shouldFilter(file2), "Pods directory should be filtered");
+
+        // dist/
+        MergeFileDetail file3 = new MergeFileDetail();
+        file3.setPath("dist/bundle.js");
+        file3.setCode("console.log('bundled');");
+        file3.setDiff("diff");
+        assertTrue(filter.shouldFilter(file3), "dist directory should be filtered");
+
+        // node_modules/
+        MergeFileDetail file4 = new MergeFileDetail();
+        file4.setPath("node_modules/vue/dist/vue.js");
+        file4.setCode("module.exports = {};");
+        file4.setDiff("diff");
+        assertTrue(filter.shouldFilter(file4), "node_modules directory should be filtered");
+    }
+
+    @Test
+    void testShouldFilter_ExcludePatterns() {
+        // minified JS
+        MergeFileDetail minJs = new MergeFileDetail();
+        minJs.setPath("static/js/app.min.js");
+        minJs.setCode("var a=1;");
+        minJs.setDiff("diff");
+        assertTrue(filter.shouldFilter(minJs), "*.min.js should be filtered");
+
+        // minified CSS
+        MergeFileDetail minCss = new MergeFileDetail();
+        minCss.setPath("assets/style.min.css");
+        minCss.setCode("body{margin:0}");
+        minCss.setDiff("diff");
+        assertTrue(filter.shouldFilter(minCss), "*.min.css should be filtered");
+
+        // Protobuf generated code
+        MergeFileDetail pbGo = new MergeFileDetail();
+        pbGo.setPath("api/v1/user.pb.go");
+        pbGo.setCode("package v1");
+        pbGo.setDiff("diff");
+        assertTrue(filter.shouldFilter(pbGo), "*.pb.go should be filtered");
+
+        // Python protobuf
+        MergeFileDetail pbPy = new MergeFileDetail();
+        pbPy.setPath("protos/service_pb2.py");
+        pbPy.setCode("# -*- coding: utf-8 -*-");
+        pbPy.setDiff("diff");
+        assertTrue(filter.shouldFilter(pbPy), "*_pb2.py should be filtered");
+
+        // Source map
+        MergeFileDetail mapFile = new MergeFileDetail();
+        mapFile.setPath("bundle.js.map");
+        mapFile.setCode("{\"version\":3}");
+        mapFile.setDiff("diff");
+        assertTrue(filter.shouldFilter(mapFile), "*.map should be filtered");
+    }
+
+    @Test
+    void testShouldFilter_CodeExtensionExceedsHardLineLimit() {
+        MergeFileDetail file = new MergeFileDetail();
+        file.setPath("src/GeneratedMegaCode.java");
+
+        // 10001 lines of code exceeds hard limit of 10,000 lines
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i <= 10000; i++) {
+            sb.append("int a = ").append(i).append(";\n");
+        }
+        file.setCode(sb.toString());
+        file.setDiff("diff content");
+
+        assertTrue(filter.shouldFilter(file), "Code file exceeding hard line limit (10,000) should be filtered");
+    }
+
+    @Test
+    void testShouldFilter_CodeExtensionExceedsHardFileSizeLimit() {
+        MergeFileDetail file = new MergeFileDetail();
+        file.setPath("src/GiantClass.java");
+
+        // 2049 KB exceeds 2048 KB hard limit
+        char[] chars = new char[2049 * 1024];
+        Arrays.fill(chars, 'x');
+        file.setCode(new String(chars));
+        file.setDiff("diff content");
+
+        assertTrue(filter.shouldFilter(file), "Code file exceeding hard file size limit (2048 KB) should be filtered");
+    }
+
+    @Test
+    void testShouldNotFilter_CodeExtensionWithinHardLimit() {
+        MergeFileDetail file = new MergeFileDetail();
+        file.setPath("src/LargeController.java");
+
+        // 7000 lines is over soft limit (5000) but within hard limit (10000)
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i <= 7000; i++) {
+            sb.append("System.out.println(\"line\");\n");
+        }
+        file.setCode(sb.toString());
+        file.setDiff("diff content");
+
+        assertFalse(filter.shouldFilter(file), "Valid code file within hard limit should pass filter");
+    }
 }

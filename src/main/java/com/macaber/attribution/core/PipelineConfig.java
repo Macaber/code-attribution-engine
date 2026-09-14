@@ -86,6 +86,27 @@ public class PipelineConfig {
     @Value("${attribution.filter.enabled:true}")
     private boolean filterEnabled = true;
 
+    @Value("${attribution.filter.exclude-filenames:package-lock.json,pnpm-lock.yaml,yarn.lock,bun.lockb,bun.lock,npm-shrinkwrap.json,go.sum,go.work.sum,Cargo.lock,composer.lock,Podfile.lock,Package.resolved,packages.lock.json,pubspec.lock,Pipfile.lock,poetry.lock,uv.lock,pdm.lock,schema.rb}")
+    private List<String> excludeFilenames = java.util.Arrays.asList(
+            "package-lock.json", "pnpm-lock.yaml", "yarn.lock", "bun.lockb", "bun.lock",
+            "npm-shrinkwrap.json", "go.sum", "go.work.sum", "Cargo.lock", "composer.lock",
+            "Podfile.lock", "Package.resolved", "packages.lock.json", "pubspec.lock",
+            "Pipfile.lock", "poetry.lock", "uv.lock", "pdm.lock", "schema.rb"
+    );
+
+    @Value("${attribution.filter.exclude-paths:vendor/,node_modules/,Pods/,dist/,build/,target/,out/,bin/,obj/,third_party/,thirdparty/,extern/,__snapshots__/,coverage/,.next/,.nuxt/}")
+    private List<String> excludePaths = java.util.Arrays.asList(
+            "vendor/", "node_modules/", "Pods/", "dist/", "build/", "target/", "out/",
+            "bin/", "obj/", "third_party/", "thirdparty/", "extern/", "__snapshots__/", "coverage/",
+            ".next/", ".nuxt/"
+    );
+
+    @Value("${attribution.filter.exclude-patterns:.*\\.min\\.(js|css)$,.*\\.pb\\.go$,.*_pb2\\.py$,.*_pb2_grpc\\.py$,.*\\.map$,.*\\.snap$,.*\\.pbxproj$}")
+    private List<String> excludePatterns = java.util.Arrays.asList(
+            ".*\\.min\\.(js|css)$", ".*\\.pb\\.go$", ".*_pb2\\.py$", ".*_pb2_grpc\\.py$",
+            ".*\\.map$", ".*\\.snap$", ".*\\.pbxproj$"
+    );
+
     @Value("${attribution.filter.exclude-extensions:log,txt,png,jpg,jpeg,gif,pdf,zip,tar,gz,exe,dll,so,bin,woff,ttf,class,jar,lock,csv,tsv,xlsx}")
     private List<String> excludeExtensions = java.util.Arrays.asList(
             "log", "txt", "png", "jpg", "jpeg", "gif", "pdf", "zip", "tar", "gz", "exe", "dll", "so",
@@ -105,6 +126,15 @@ public class PipelineConfig {
 
     @Value("${attribution.filter.max-file-lines:5000}")
     private int maxFileLines = 5000;
+
+    @Value("${attribution.filter.hard-max-file-size-kb:2048}")
+    private int hardMaxFileSizeKb = 2048;
+
+    @Value("${attribution.filter.hard-max-diff-size-kb:500}")
+    private int hardMaxDiffSizeKb = 500;
+
+    @Value("${attribution.filter.hard-max-file-lines:10000}")
+    private int hardMaxFileLines = 10000;
 
     @Value("${attribution.filter.filter-binary:true}")
     private boolean filterBinary = true;

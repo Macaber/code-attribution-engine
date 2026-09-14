@@ -50,18 +50,61 @@ public class AttributionFilter {
             return false;
         }
 
-        // 1. Exclude extensions check
-        String extension = getFileExtension(path).toLowerCase();
-        if (pipelineConfig.getExcludeExtensions() != null && !extension.isEmpty()) {
-            for (String ext : pipelineConfig.getExcludeExtensions()) {
-                if (ext.trim().equalsIgnoreCase(extension)) {
-                    log.info("[Filter] File skipped by extension: {} (matched excluded extension: {})", path, ext);
+        String normalizedPath = normalizePath(path);
+        String baseName = getBaseName(normalizedPath);
+        String extension = getFileExtension(normalizedPath).toLowerCase();
+
+        // 1. Exclude filenames check (exact basename match, case-insensitive)
+        if (pipelineConfig.getExcludeFilenames() != null && !baseName.isEmpty()) {
+            for (String fn : pipelineConfig.getExcludeFilenames()) {
+                if (fn.trim().equalsIgnoreCase(baseName)) {
+                    log.info("[Filter] File skipped by filename: {} (matched excluded filename: {})", path, fn.trim());
                     return true;
                 }
             }
         }
 
-        // 2. Binary detection
+        // 2. Exclude paths check (directory / path prefix or segment)
+        if (pipelineConfig.getExcludePaths() != null && !normalizedPath.isEmpty()) {
+            for (String p : pipelineConfig.getExcludePaths()) {
+                String trimmed = p.trim().replace('\\', '/');
+                if (trimmed.isEmpty()) continue;
+                if (normalizedPath.startsWith(trimmed)
+                        || normalizedPath.contains("/" + trimmed)
+                        || (trimmed.endsWith("/") && (normalizedPath + "/").startsWith(trimmed))) {
+                    log.info("[Filter] File skipped by path: {} (matched excluded path: {})", path, p.trim());
+                    return true;
+                }
+            }
+        }
+
+        // 3. Exclude patterns check (regex matching against normalized path)
+        if (pipelineConfig.getExcludePatterns() != null && !normalizedPath.isEmpty()) {
+            for (String patternStr : pipelineConfig.getExcludePatterns()) {
+                if (patternStr == null || patternStr.trim().isEmpty()) continue;
+                try {
+                    Pattern pattern = Pattern.compile(patternStr.trim(), Pattern.CASE_INSENSITIVE);
+                    if (pattern.matcher(normalizedPath).find()) {
+                        log.info("[Filter] File skipped by pattern: {} (matched excluded pattern: {})", path, patternStr.trim());
+                        return true;
+                    }
+                } catch (Exception e) {
+                    log.warn("[Filter] Invalid regex pattern configured: {}", patternStr, e);
+                }
+            }
+        }
+
+        // 4. Exclude extensions check
+        if (pipelineConfig.getExcludeExtensions() != null && !extension.isEmpty()) {
+            for (String ext : pipelineConfig.getExcludeExtensions()) {
+                if (ext.trim().equalsIgnoreCase(extension)) {
+                    log.info("[Filter] File skipped by extension: {} (matched excluded extension: {})", path, ext.trim());
+                    return true;
+                }
+            }
+        }
+
+        // 5. Binary detection
         if (pipelineConfig.isFilterBinary()) {
             if (isBinaryFile(file)) {
                 log.info("[Filter] File skipped: {} is detected as binary", path);
@@ -69,16 +112,48 @@ public class AttributionFilter {
             }
         }
 
-        // 3. Bypass size/line/log filters for legitimate code extensions
-        if (pipelineConfig.getCodeExtensions() != null) {
+        // 6. Check if the file is a legitimate code file
+        boolean isCode = false;
+        if (pipelineConfig.getCodeExtensions() != null && !extension.isEmpty()) {
             for (String ext : pipelineConfig.getCodeExtensions()) {
                 if (ext.trim().equalsIgnoreCase(extension)) {
-                    return false;
+                    isCode = true;
+                    break;
                 }
             }
         }
 
-        // 4. File size / Diff size limit
+        if (isCode) {
+            // Legitimate code file: enforce HARD limits to prevent runaway files from distorting denominator or OOM
+            if (file.getCode() != null) {
+                long sizeBytes = file.getCode().length();
+                if (sizeBytes > (long) pipelineConfig.getHardMaxFileSizeKb() * 1024) {
+                    log.info("[Filter] File skipped: {} code size ({} bytes) exceeds hard limit ({} KB)",
+                            path, sizeBytes, pipelineConfig.getHardMaxFileSizeKb());
+                    return true;
+                }
+            }
+            if (file.getDiff() != null) {
+                long diffBytes = file.getDiff().length();
+                if (diffBytes > (long) pipelineConfig.getHardMaxDiffSizeKb() * 1024) {
+                    log.info("[Filter] File skipped: {} diff size ({} bytes) exceeds hard limit ({} KB)",
+                            path, diffBytes, pipelineConfig.getHardMaxDiffSizeKb());
+                    return true;
+                }
+            }
+            if (file.getCode() != null) {
+                int lineCount = countLines(file.getCode());
+                if (lineCount > pipelineConfig.getHardMaxFileLines()) {
+                    log.info("[Filter] File skipped: {} code lines ({}) exceed hard limit ({})",
+                            path, lineCount, pipelineConfig.getHardMaxFileLines());
+                    return true;
+                }
+            }
+            // Within hard limits, legitimate code passes filter and is exempt from log heuristic false positives
+            return false;
+        }
+
+        // 7. Non-code / unclassified files: enforce standard soft limits
         if (file.getCode() != null) {
             long sizeBytes = file.getCode().length();
             if (sizeBytes > (long) pipelineConfig.getMaxFileSizeKb() * 1024) {
@@ -95,8 +170,6 @@ public class AttributionFilter {
                 return true;
             }
         }
-
-        // 5. File line count limit
         if (file.getCode() != null) {
             int lineCount = countLines(file.getCode());
             if (lineCount > pipelineConfig.getMaxFileLines()) {
@@ -106,7 +179,7 @@ public class AttributionFilter {
             }
         }
 
-        // 6. Log file detection
+        // 8. Log file detection (for non-code/unclassified files)
         if (pipelineConfig.isFilterLogs()) {
             if (isLogFile(file)) {
                 log.info("[Filter] File skipped: {} is detected as log file/content", path);
@@ -115,6 +188,23 @@ public class AttributionFilter {
         }
 
         return false;
+    }
+
+    private String normalizePath(String path) {
+        if (path == null) return "";
+        String normalized = path.replace('\\', '/').trim();
+        while (normalized.startsWith("/")) {
+            normalized = normalized.substring(1);
+        }
+        return normalized;
+    }
+
+    private String getBaseName(String normalizedPath) {
+        int idx = normalizedPath.lastIndexOf('/');
+        if (idx >= 0) {
+            return normalizedPath.substring(idx + 1);
+        }
+        return normalizedPath;
     }
 
     private String getFileExtension(String path) {
