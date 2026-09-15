@@ -566,30 +566,101 @@ body {
 }
 
 .workspace-title-bar {
-    height: 60px;
+    min-height: 60px;
+    height: auto;
     border-bottom: 1px solid var(--border-color);
     background: var(--bg-header);
     backdrop-filter: blur(8px);
     display: flex;
     align-items: center;
     justify-content: space-between;
-    padding: 0 24px;
+    padding: 8px 24px;
+    gap: 12px;
 }
 
 .chunk-title-info {
     display: flex;
     align-items: center;
-    gap: 12px;
+    gap: 8px 12px;
+    flex-wrap: wrap;
+    flex: 1;
+    min-width: 0;
 }
 
 .chunk-title-info h2 {
     font-size: 15px;
     font-weight: 600;
     color: var(--text-primary);
-    max-width: 400px;
+    max-width: 480px;
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+    display: inline-flex;
+    align-items: baseline;
+    gap: 6px;
+}
+
+.chunk-title-file-box {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    background: var(--bg-card);
+    border: 1px solid var(--border-color);
+    padding: 4px 10px;
+    border-radius: 8px;
+    cursor: pointer;
+    transition: all 0.2s ease;
+    max-width: 380px;
+    min-width: 0;
+    flex-shrink: 1;
+    white-space: nowrap;
+    overflow: hidden;
+    position: relative;
+}
+
+.chunk-title-file-box:hover {
+    border-color: var(--accent-indigo);
+    background: var(--bg-surface-hover);
+    box-shadow: 0 0 10px var(--border-color-glow);
+}
+
+.chunk-title-file-box .file-icon {
+    font-size: 14px;
+    flex-shrink: 0;
+}
+
+.chunk-file-path-text {
+    font-size: 13px;
+    font-weight: 600;
+    font-family: var(--font-mono);
+    color: var(--text-primary);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    min-width: 0;
+    flex: 1;
+    display: inline-block;
+    vertical-align: middle;
+}
+
+.btn-copy-mini {
+    background: transparent;
+    border: none;
+    font-size: 12px;
+    cursor: pointer;
+    padding: 2px 4px;
+    border-radius: 4px;
+    color: var(--text-secondary);
+    opacity: 0.7;
+    transition: all 0.15s ease;
+    flex-shrink: 0;
+}
+
+.btn-copy-mini:hover {
+    opacity: 1;
+    background: var(--bg-tab-hover);
+    color: var(--text-primary);
+    transform: scale(1.1);
 }
 
 .chunk-match-badge {
@@ -1559,6 +1630,37 @@ body {
     gap: 8px;
 }
 
+.card-file-box {
+    display: flex;
+    align-items: baseline;
+    gap: 6px;
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+}
+
+.card-file-name {
+    font-family: var(--font-mono);
+    font-size: 13px;
+    font-weight: 700;
+    color: var(--text-primary);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    flex: 1;
+    min-width: 0;
+}
+
+.card-file-dir {
+    font-family: var(--font-mono);
+    font-size: 11px;
+    color: var(--text-muted);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    flex: 1;
+}
+
 .file-path-text {
     font-family: var(--font-mono);
     font-size: 12px;
@@ -1568,6 +1670,46 @@ body {
     overflow: hidden;
     text-overflow: ellipsis;
     flex: 1;
+}
+
+.badge-report {
+    background: rgba(139, 92, 246, 0.15);
+    border: 1px solid rgba(139, 92, 246, 0.35);
+    color: #c084fc;
+    font-size: 12px;
+    font-weight: 600;
+    border-radius: 6px;
+    padding: 2px 8px;
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    transition: all 0.2s ease;
+    text-decoration: none;
+    white-space: nowrap;
+}
+
+.badge-report.clickable {
+    cursor: pointer;
+}
+
+.badge-report.clickable:hover {
+    background: rgba(139, 92, 246, 0.25);
+    border-color: #c084fc;
+    color: #f3e8ff;
+    transform: translateY(-1px);
+    box-shadow: 0 2px 10px rgba(139, 92, 246, 0.35);
+}
+
+body.light-theme .badge-report {
+    background: rgba(124, 58, 237, 0.08);
+    border-color: rgba(124, 58, 237, 0.25);
+    color: #7c3aed;
+}
+
+body.light-theme .badge-report.clickable:hover {
+    background: rgba(124, 58, 237, 0.16);
+    border-color: #7c3aed;
+    color: #5b21b6;
 }
 
 .card-info-row, .card-meta-row, .card-branch-row {

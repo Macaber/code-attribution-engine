@@ -48,6 +48,115 @@ function escapeHtml(value) {
         .replace(/'/g, '&#39;');
 }
 
+// Parse file path into directory and file name, with smart directory shortening for UI display
+function parseFilePath(filePath, maxDirChars = 30) {
+    if (!filePath) return { dir: '', displayDir: '', fileName: '', fullPath: '' };
+    const cleanPath = String(filePath).replace(/\\/g, '/');
+    const lastSlash = cleanPath.lastIndexOf('/');
+    if (lastSlash === -1) {
+        return { dir: '', displayDir: '', fileName: cleanPath, fullPath: cleanPath };
+    }
+    const dir = cleanPath.substring(0, lastSlash + 1);
+    const fileName = cleanPath.substring(lastSlash + 1);
+    
+    let displayDir = dir;
+    if (dir.length > maxDirChars) {
+        const segments = dir.split('/').filter(Boolean);
+        if (segments.length > 2) {
+            const first = segments[0];
+            const last = segments[segments.length - 1];
+            displayDir = `${first}/.../${last}/`;
+        } else if (segments.length === 2) {
+            displayDir = `${segments[0]}/.../`;
+        } else {
+            displayDir = '.../' + dir.slice(-maxDirChars);
+        }
+    }
+    return { dir, displayDir, fileName, fullPath: cleanPath };
+}
+
+// Smart path truncation for single-line display (e.g. ".../filename.ext" or "prefix/.../filename.ext")
+function formatTruncatedPath(filePath, maxLength = 36) {
+    if (!filePath) return '';
+    const cleanPath = String(filePath).replace(/\\/g, '/');
+    if (cleanPath.length <= maxLength) return cleanPath;
+
+    const lastSlash = cleanPath.lastIndexOf('/');
+    if (lastSlash === -1) {
+        const dotIdx = cleanPath.lastIndexOf('.');
+        if (dotIdx > 0 && cleanPath.length - dotIdx < 10) {
+            const ext = cleanPath.substring(dotIdx);
+            const base = cleanPath.substring(0, dotIdx);
+            return base.slice(0, maxLength - ext.length - 3) + '...' + ext;
+        }
+        return cleanPath.slice(0, maxLength - 3) + '...';
+    }
+
+    const fileName = cleanPath.substring(lastSlash + 1);
+    const dir = cleanPath.substring(0, lastSlash);
+
+    // If filename alone is already close to or exceeds maxLength
+    if (fileName.length >= maxLength - 5) {
+        return '.../' + fileName;
+    }
+
+    const dirSegments = dir.split('/').filter(Boolean);
+    const firstPart = dirSegments[0] || '';
+    const remainingForPrefix = maxLength - fileName.length - 5; // ".../" + "/"
+
+    if (firstPart.length > 0 && firstPart.length <= remainingForPrefix) {
+        return `${firstPart}/.../${fileName}`;
+    }
+
+    return '.../' + fileName;
+}
+
+// Copy text to clipboard with toast notification
+function copyToClipboard(text, successMsg = '已复制到剪贴板') {
+    if (!text) return;
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(text).then(() => {
+            showToast(successMsg);
+        }).catch(() => {
+            fallbackCopyText(text, successMsg);
+        });
+    } else {
+        fallbackCopyText(text, successMsg);
+    }
+}
+
+function fallbackCopyText(text, successMsg) {
+    const textArea = document.createElement('textarea');
+    textArea.value = text;
+    textArea.style.position = 'fixed';
+    textArea.style.left = '-9999px';
+    document.body.appendChild(textArea);
+    textArea.focus();
+    textArea.select();
+    try {
+        document.execCommand('copy');
+        showToast(successMsg);
+    } catch (err) {
+        console.error('Fallback copy failed', err);
+    }
+    document.body.removeChild(textArea);
+}
+
+// Jump to workspace and load report
+function jumpToReport(reportId) {
+    if (!reportId) return;
+    const navWorkspaceBtn = document.getElementById('nav-workspace-btn');
+    if (navWorkspaceBtn) {
+        navWorkspaceBtn.click();
+    }
+    const searchInput = document.getElementById('report-search-input');
+    if (searchInput) {
+        searchInput.value = reportId;
+    }
+    loadReport(reportId);
+    showToast(`已切换至工作台并加载报告 #${reportId}`);
+}
+
 // DOM Elements
 const reportList = document.getElementById('report-list');
 const prevPageBtn = document.getElementById('prev-page-btn');
@@ -734,7 +843,13 @@ function selectChunk(chunk) {
     visualizationWorkspace.classList.remove('hidden');
 
     // Update Chunk Header details
-    currentChunkFile.textContent = chunk.filePath;
+    const truncatedChunkPath = formatTruncatedPath(chunk.filePath, 36);
+    currentChunkFile.textContent = truncatedChunkPath || '未知文件';
+    currentChunkFile.title = `完整文件路径: ${chunk.filePath || ''}\n(点击复制完整路径)`;
+    currentChunkFile.style.cursor = 'pointer';
+    currentChunkFile.onclick = () => {
+        if (chunk.filePath) copyToClipboard(chunk.filePath, '已复制文件路径: ' + chunk.filePath);
+    };
     currentChunkLines.textContent = `Lines ${chunk.startLine} - ${chunk.endLine}`;
     currentChunkUserId.textContent = chunk.userId || '未知作者';
     
@@ -1380,16 +1495,20 @@ function renderChunksList() {
             item.classList.add('active');
         }
 
+        const truncatedCardPath = formatTruncatedPath(chunk.filePath, 28);
         const scorePercent = chunk.score != null ? (chunk.score * 100).toFixed(1) + '%' : '0.0%';
         const attributionClass = chunk.attribution || 'none';
         const formattedDate = chunk.reportCreatedAt ? chunk.reportCreatedAt.replace('T', ' ').substring(0, 16) : '-';
 
         item.innerHTML = `
             <div class="card-title-row">
-                <span class="file-path-text" title="${escapeHtml(chunk.filePath)}">${escapeHtml(chunk.filePath)}</span>
+                <div class="card-file-box" title="${escapeHtml(chunk.filePath)}">
+                    <span class="card-file-name">${escapeHtml(truncatedCardPath || '未知文件')}</span>
+                </div>
                 <span class="chunk-badge ${escapeHtml(attributionClass)}">${escapeHtml(attributionClass.replace('_', ' '))} ${escapeHtml(scorePercent)}</span>
             </div>
             <div class="card-info-row">
+                <span class="badge badge-report" title="所属报告 ID: ${escapeHtml(chunk.reportId || '-')}">📑 Report #${escapeHtml(chunk.reportId || '-')}</span>
                 <span class="badge badge-lines">Lines ${escapeHtml(chunk.startLine)}-${escapeHtml(chunk.endLine)} (${escapeHtml(chunk.analyzedLines || 0)}行)</span>
                 <span class="badge badge-user">👤 ${escapeHtml(chunk.userId) || '未知提交人'}</span>
             </div>
@@ -1429,9 +1548,68 @@ async function loadChunkDetail(chunkId) {
         if (noState) noState.classList.add('hidden');
         vizWorkspace.classList.remove('hidden');
 
-        // Header metadata
-        const filePathEl = document.getElementById('chunk-tab-file-path');
-        if (filePathEl) filePathEl.textContent = detail.filePath;
+        // Header metadata - File Path with smart truncation and full path on hover
+        const filePathBox = document.getElementById('chunk-tab-file-box');
+        const filePathText = document.getElementById('chunk-tab-file-path');
+        const copyPathBtn = document.getElementById('chunk-tab-copy-path-btn');
+        const truncatedPath = formatTruncatedPath(detail.filePath, 36);
+
+        if (filePathText) {
+            filePathText.textContent = truncatedPath || '未知文件';
+            filePathText.title = `完整文件路径: ${detail.filePath || ''}`;
+        }
+        if (filePathBox) {
+            filePathBox.title = `完整文件路径: ${detail.filePath || ''}\n(点击复制完整路径)`;
+            filePathBox.onclick = () => {
+                if (detail.filePath) {
+                    copyToClipboard(detail.filePath, '已复制文件路径: ' + detail.filePath);
+                }
+            };
+            filePathBox.onmouseenter = () => {
+                if (!hoverTooltip || !detail.filePath) return;
+                hoverTooltip.innerHTML = `
+                    <div style="font-weight: 700; margin-bottom: 4px; color: var(--accent-indigo); font-size: 13px;">📄 完整文件路径</div>
+                    <div style="font-family: var(--font-mono); font-size: 12px; word-break: break-all; color: var(--text-primary); max-width: 460px; line-height: 1.4;">${escapeHtml(detail.filePath)}</div>
+                    <div style="font-size: 11px; margin-top: 6px; color: var(--text-muted);">💡 点击文件框或 📋 可直接复制完整路径</div>
+                `;
+                hoverTooltip.classList.remove('hidden');
+                const rect = filePathBox.getBoundingClientRect();
+                hoverTooltip.style.position = 'fixed';
+                hoverTooltip.style.left = `${Math.max(16, rect.left)}px`;
+                hoverTooltip.style.top = `${rect.bottom + 8}px`;
+                hoverTooltip.style.zIndex = '9999';
+            };
+            filePathBox.onmouseleave = () => {
+                if (hoverTooltip) hoverTooltip.classList.add('hidden');
+            };
+        }
+        if (copyPathBtn) {
+            copyPathBtn.onclick = (e) => {
+                e.stopPropagation();
+                if (detail.filePath) {
+                    copyToClipboard(detail.filePath, '已复制文件路径: ' + detail.filePath);
+                }
+            };
+        }
+
+        // Header metadata - Report ID Badge
+        const reportBadge = document.getElementById('chunk-tab-report-badge');
+        const reportIdEl = document.getElementById('chunk-tab-report-id');
+        if (reportIdEl) {
+            reportIdEl.textContent = detail.reportId != null ? detail.reportId : '-';
+        }
+        if (reportBadge) {
+            if (detail.reportId) {
+                reportBadge.style.display = 'inline-flex';
+                reportBadge.title = `所属报告 ID: ${detail.reportId} (点击跳转到工作台查看该报告)`;
+                reportBadge.onclick = (e) => {
+                    e.stopPropagation();
+                    jumpToReport(detail.reportId);
+                };
+            } else {
+                reportBadge.style.display = 'none';
+            }
+        }
 
         const linesBadge = document.getElementById('chunk-tab-lines-badge');
         if (linesBadge) linesBadge.textContent = `Lines ${detail.startLine} - ${detail.endLine}`;

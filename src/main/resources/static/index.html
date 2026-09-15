@@ -8,7 +8,7 @@
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
     <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:ital,wght@0,300;0,400;0,500;1,400&family=Outfit:wght@300;400;500;600;700&display=swap" rel="stylesheet">
-    <link rel="stylesheet" href="styles.css">
+    <link rel="stylesheet" href="styles.css?v=20260915_02">
 </head>
 <body class="dark-theme">
     <div class="app-container">
@@ -275,7 +275,14 @@
                                 <!-- Title Bar of selected Chunk -->
                                 <div class="workspace-title-bar">
                                     <div class="chunk-title-info">
-                                        <h2 id="chunk-tab-file-path">File Path</h2>
+                                        <div id="chunk-tab-file-box" class="chunk-title-file-box" title="点击复制完整文件路径">
+                                            <span class="file-icon">📄</span>
+                                            <span class="chunk-file-path-text" id="chunk-tab-file-path">File Path</span>
+                                            <button type="button" class="btn-copy-mini" id="chunk-tab-copy-path-btn" title="复制完整路径">📋</button>
+                                        </div>
+                                        <span id="chunk-tab-report-badge" class="badge badge-report clickable" title="点击跳转到工作台查看该报告">
+                                            📑 Report #<span id="chunk-tab-report-id">-</span> ↗
+                                        </span>
                                         <span id="chunk-tab-lines-badge" class="badge">Lines 0 - 0</span>
                                         <span id="chunk-tab-user-badge" class="badge badge-secondary">Author</span>
                                         <span id="chunk-tab-repo-badge" class="badge badge-outline">Repo</span>
@@ -334,6 +341,6 @@
     <!-- Tooltip Element -->
     <div id="hover-tooltip" class="tooltip hidden"></div>
 
-    <script src="app.js"></script>
+    <script src="app.js?v=20260915_02"></script>
 </body>
 </html>
