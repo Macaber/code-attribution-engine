@@ -53,6 +53,9 @@ class ReportControllerTest {
     @MockBean
     private com.macaber.attribution.service.AiMessageService aiMessageService;
 
+    @MockBean
+    private com.macaber.attribution.service.AttributionJobService jobService;
+
 
 
     @Test
@@ -187,14 +190,19 @@ class ReportControllerTest {
         Mockito.when(resultService.getById(1L)).thenReturn(report);
         Mockito.when(fileDetailService.list(any(com.baomidou.mybatisplus.core.conditions.Wrapper.class))).thenReturn(List.of(fileDetail));
         Mockito.when(attributionFilter.shouldFilter(any())).thenReturn(false);
+        Mockito.when(jobService.enqueueRecalculation(any())).thenReturn(
+                com.macaber.attribution.entity.AttributionJob.builder()
+                        .jobId("job-1").generation(2).build());
 
         mockMvc.perform(post("/api/reports/1/recalculate"))
                 .andExpect(status().isAccepted())
                 .andExpect(jsonPath("$.status").value("accepted"))
                 .andExpect(jsonPath("$.reportId").value(1))
+                .andExpect(jsonPath("$.generation").value(2))
                 .andExpect(jsonPath("$.message").value("Recalculation job queued"));
 
-        Mockito.verify(queueProducer, Mockito.times(1)).addJob(any());
+        Mockito.verify(jobService, Mockito.times(1)).enqueueRecalculation(any());
+        Mockito.verify(queueProducer, Mockito.times(1)).signalWakeup();
     }
 
     @Test
@@ -247,15 +255,18 @@ class ReportControllerTest {
         Mockito.when(resultService.getById(1L)).thenReturn(report);
         Mockito.when(fileDetailService.list(any(com.baomidou.mybatisplus.core.conditions.Wrapper.class))).thenReturn(List.of(fileDetail));
         Mockito.when(attributionFilter.shouldFilter(any())).thenReturn(false);
+        Mockito.when(jobService.enqueueRecalculation(any())).thenReturn(
+                com.macaber.attribution.entity.AttributionJob.builder()
+                        .jobId("job-2").generation(2).build());
 
         mockMvc.perform(post("/api/reports/1/recalculate").param("timeframeDays", "15"))
                 .andExpect(status().isAccepted())
                 .andExpect(jsonPath("$.status").value("accepted"))
                 .andExpect(jsonPath("$.reportId").value(1));
 
-        Mockito.verify(queueProducer, Mockito.times(1)).addJob(org.mockito.ArgumentMatchers.argThat(job -> 
-                job.getTimeframeDays() != null && job.getTimeframeDays() == 15
-        ));
+        Mockito.verify(jobService, Mockito.times(1)).enqueueRecalculation(
+                org.mockito.ArgumentMatchers.argThat(job ->
+                        job.getTimeframeDays() != null && job.getTimeframeDays() == 15));
     }
 
     @Test

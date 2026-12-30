@@ -64,6 +64,10 @@ public class SimilarityEngine {
         private LineMapping aiLineMapping;
         /** Pre-calculated line mapping for diff chunk */
         private LineMapping chunkLineMapping;
+        /** Pre-calculated Winnowing fingerprints of the AI code (cache across chunks) */
+        private java.util.Set<Long> aiFingerprints;
+        /** Pre-calculated Winnowing fingerprints of the diff chunk (cache across messages) */
+        private java.util.Set<Long> chunkFingerprints;
     }
 
     /**
@@ -103,67 +107,38 @@ public class SimilarityEngine {
                     .build();
         }
 
-        // ── Line-level LCS: each normalized line is an atomic comparison unit ──
-        // This eliminates cross-line token leakage and the need for per-line thresholds.
-        List<LCS.LcsLineMatch> matches = lcs.calculateTraceableLcsLineMatches(
-                aiLineMapping.getNormalizedLines(), chunkLineMapping.getNormalizedLines()
-        );
-
-        // Map matched normalizedLines indices back to original 0-indexed line numbers
-        int exactContributedLines = matches.size();
-        Set<Integer> contributedLineIndices = new HashSet<>();
-        List<Map<String, Integer>> lineMatches = new java.util.ArrayList<>();
-        for (LCS.LcsLineMatch match : matches) {
-            int origTgt = chunkLineMapping.getOriginalLineIndices().get(match.getTgtIndex());
-            int origRef = aiLineMapping.getOriginalLineIndices().get(match.getRefIndex());
-            contributedLineIndices.add(origTgt);
-            lineMatches.add(Map.of("chunkLineIdx", origTgt, "aiLineIdx", origRef));
+        // ── Evidence bookkeeping helpers ──
+        // A matched line only counts as attribution evidence when the line
+        // itself is distinctive (see LineEvidence). Boilerplate lines
+        // (braces, imports, return null;, getter signatures, bare tags)
+        // have weight 0 and can never, on their own, classify a chunk.
+        int chunkNonTrivialLines = 0;
+        for (String line : chunkLineMapping.getNormalizedLines()) {
+            if (LineEvidence.isNonTrivial(line)) chunkNonTrivialLines++;
         }
-
-        // Trivial line filter: when chunk analyzed lines > 1 and match is exactly 1 line
-        // and that line content is in the configured trivial list, classify as non-match (NONE).
-        if (config.getL2().isFilterTrivialEnabled()
-                && chunkLineMapping.getNormalizedLines().size() > 1
-                && exactContributedLines == 1) {
-            int matchedIdx = matches.get(0).getTgtIndex();
-            String matchedLineContent = chunkLineMapping.getNormalizedLines().get(matchedIdx);
-            if (config.getL2().getNormalizedTrivialLines().contains(matchedLineContent)) {
-                Map<String, Double> details = new HashMap<>();
-                details.put("l1WinnowingScore", 0.0);
-                details.put("l2LcsScore", 0.0);
-                details.put("trivialFiltered", 1.0);
-                return EvaluationResult.builder()
-                        .score(0)
-                        .matchType(MatchType.NONE)
-                        .level(PipelineLevel.L2)
-                        .details(details)
-                        .exactContributedLines(0)
-                        .contributedLineIndices(new HashSet<>())
-                        .build();
-            }
-        }
-
 
         // ═════════════════════════════════════════════════════
-        // Short-text bypass: when either text is shorter than k-gram minimum length,
-        // Winnowing cannot produce valid fingerprints, skip directly to L2 LCS.
-        // Typical scenario: AI only generated 1-2 lines of code (e.g., "return true;")
+        // L1: Winnowing — Document fingerprint (ultra fast)
+        // Runs BEFORE the line LCS so clearly-unrelated pairs are rejected
+        // without paying for DP. Uses Containment rather than Jaccard:
+        // |fpDiff ∩ fpAI| / |fpDiff|
         // ═════════════════════════════════════════════════════
         boolean isShortText =
                 normalizedChunk.length() < winnowingMinLength ||
                 normalizedAi.length() < winnowingMinLength;
 
-        // ═════════════════════════════════════════════════════
-        // L1: Winnowing — Document fingerprint (ultra fast)
-        // Uses Containment rather than Jaccard: |fpDiff ∩ fpAI| / |fpDiff|
-        // "How many of Diff's fingerprints can be found in AI code?"
-        // ═════════════════════════════════════════════════════
         double l1Score = 0.0;
+        int chunkFingerprintCount = 0;
         Map<String, Double> details = new HashMap<>();
 
         if (!isShortText) {
-            Set<Long> fpAi = winnowing.getFingerprints(normalizedAi);
-            Set<Long> fpDiff = winnowing.getFingerprints(normalizedChunk);
+            Set<Long> fpAi = (options != null && options.getAiFingerprints() != null)
+                    ? options.getAiFingerprints()
+                    : winnowing.getFingerprints(normalizedAi);
+            Set<Long> fpDiff = (options != null && options.getChunkFingerprints() != null)
+                    ? options.getChunkFingerprints()
+                    : winnowing.getFingerprints(normalizedChunk);
+            chunkFingerprintCount = fpDiff.size();
 
             if (!fpDiff.isEmpty()) {
                 int contained = 0;
@@ -172,34 +147,112 @@ public class SimilarityEngine {
                 }
                 l1Score = (double) contained / fpDiff.size();
             }
+        }
+        details.put("l1WinnowingScore", l1Score);
 
-            if (l1Score >= config.getL1().getFastPass()) {
-                details.put("l1WinnowingScore", l1Score);
-                return EvaluationResult.builder()
-                        .score(l1Score)
-                        .matchType(MatchType.STRICT)
-                        .level(PipelineLevel.L1)
-                        .details(details)
-                        .exactContributedLines(exactContributedLines)
-                        .contributedLineIndices(contributedLineIndices)
-                        .lineMatches(lineMatches)
-                        .build();
+        // Cheap exact-overlap probe (hash set intersection over distinctive
+        // lines) so the L1 fast-fail below does not need the LCS DP, and so
+        // a few copied lines buried in a large chunk are never masked.
+        boolean hasDistinctiveExactOverlap = false;
+        {
+            Set<String> aiLineSet = new HashSet<>(aiLineMapping.getNormalizedLines());
+            for (String line : chunkLineMapping.getNormalizedLines()) {
+                if (LineEvidence.isNonTrivial(line) && aiLineSet.contains(line)) {
+                    hasDistinctiveExactOverlap = true;
+                    break;
+                }
             }
-            // L1 fast-fail only when LCS found no exact line matches.
-            // Physical line-level hits are ground truth and must not be masked by low
-            // fingerprint containment (e.g. a few AI lines buried in mostly new code).
-            if (l1Score <= config.getL1().getFastFail() && exactContributedLines == 0) {
-                details.put("l1WinnowingScore", l1Score);
-                return EvaluationResult.builder()
-                        .score(0)
-                        .matchType(MatchType.NONE)
-                        .level(PipelineLevel.L1)
-                        .details(details)
-                        .exactContributedLines(0)
-                        .contributedLineIndices(new HashSet<>())
-                        .lineMatches(lineMatches)
-                        .build();
-            }
+        }
+
+        if (!isShortText
+                && l1Score <= config.getL1().getFastFail()
+                && !hasDistinctiveExactOverlap) {
+            return EvaluationResult.builder()
+                    .score(0)
+                    .matchType(MatchType.NONE)
+                    .level(PipelineLevel.L1)
+                    .details(details)
+                    .exactContributedLines(0)
+                    .contributedLineIndices(new HashSet<>())
+                    .lineMatches(new java.util.ArrayList<>())
+                    .build();
+        }
+
+        // ── Line-level LCS: each normalized line is an atomic comparison unit ──
+        List<LCS.LcsLineMatch> matches = lcs.calculateTraceableLcsLineMatches(
+                aiLineMapping.getNormalizedLines(), chunkLineMapping.getNormalizedLines()
+        );
+
+        int exactContributedLines = matches.size();
+        Set<Integer> contributedLineIndices = new HashSet<>();
+        List<Map<String, Integer>> lineMatches = new java.util.ArrayList<>();
+        double evidenceWeight = 0.0;
+        int matchedNonTrivialLines = 0;
+        for (LCS.LcsLineMatch match : matches) {
+            int origTgt = chunkLineMapping.getOriginalLineIndices().get(match.getTgtIndex());
+            int origRef = aiLineMapping.getOriginalLineIndices().get(match.getRefIndex());
+            contributedLineIndices.add(origTgt);
+            lineMatches.add(Map.of("chunkLineIdx", origTgt, "aiLineIdx", origRef));
+            String matchedLine = chunkLineMapping.getNormalizedLines().get(match.getTgtIndex());
+            double w = LineEvidence.weight(matchedLine);
+            evidenceWeight += w;
+            if (w > 0) matchedNonTrivialLines++;
+        }
+        details.put("evidenceWeight", evidenceWeight);
+        details.put("matchedNonTrivialLines", (double) matchedNonTrivialLines);
+
+        // ── Minimum-evidence gate ──
+        // Classification requires enough distinctive matched material:
+        // either the summed evidence weight reaches the configured minimum,
+        // or at least two distinctive lines covering at least half of the
+        // chunk's distinctive lines matched, or the chunk is a single
+        // distinctive line that matched in full.
+        boolean strictEligible = !isShortText
+                && normalizedChunk.length() >= config.getL1().getStrictMinNormalizedLength()
+                && chunkFingerprintCount >= config.getL1().getStrictMinFingerprints()
+                && chunkNonTrivialLines >= config.getL1().getStrictMinNonTrivialLines();
+        // Rewrapped code can have zero whole-line matches yet near-total
+        // fingerprint containment; that is strong evidence on its own, but
+        // only for chunks large enough to pass the STRICT gate above.
+        boolean fingerprintEvidence = strictEligible && l1Score >= config.getL1().getFastPass();
+        boolean evidenceSufficient = fingerprintEvidence
+                || evidenceWeight >= config.getMinEvidenceWeight()
+                || (matchedNonTrivialLines >= 2
+                    && evidenceWeight >= 0.5
+                    && chunkNonTrivialLines > 0
+                    && (double) matchedNonTrivialLines / chunkNonTrivialLines >= 0.5)
+                || (chunkNonTrivialLines == 1
+                    && matchedNonTrivialLines == 1
+                    && evidenceWeight >= 0.65);
+        if (!evidenceSufficient) {
+            details.put("l2LcsScore", 0.0);
+            details.put("evidenceFiltered", 1.0);
+            return EvaluationResult.builder()
+                    .score(0)
+                    .matchType(MatchType.NONE)
+                    .level(PipelineLevel.L2)
+                    .details(details)
+                    .exactContributedLines(0)
+                    .contributedLineIndices(new HashSet<>())
+                    .lineMatches(new java.util.ArrayList<>())
+                    .build();
+        }
+
+        // ── STRICT gate ──
+        // High fingerprint containment only means STRICT when there is
+        // enough material for the statistic to mean anything. Tiny chunks
+        // (one import, a 3-line getter) trivially reach containment 1.0;
+        // they fall through to L2 and are classified FUZZY at most.
+        if (fingerprintEvidence) {
+            return EvaluationResult.builder()
+                    .score(l1Score)
+                    .matchType(MatchType.STRICT)
+                    .level(PipelineLevel.L1)
+                    .details(details)
+                    .exactContributedLines(exactContributedLines)
+                    .contributedLineIndices(contributedLineIndices)
+                    .lineMatches(lineMatches)
+                    .build();
         }
 
         // ═════════════════════════════════════════════════════
@@ -208,7 +261,6 @@ public class SimilarityEngine {
         double l2Score = chunkLineMapping.getNonBlankLineCount() > 0
                 ? (double) exactContributedLines / chunkLineMapping.getNonBlankLineCount()
                 : 0;
-        details.put("l1WinnowingScore", l1Score);
         details.put("l2LcsScore", l2Score);
 
         if (l2Score >= config.getL2().getFastPass()) {
@@ -223,9 +275,6 @@ public class SimilarityEngine {
                     .build();
         }
 
-        // We intentionally removed L2 fastFail here. Even if L2 score is < 0.30,
-        // it might still contain exactContributedLines > 0. Since L3 AST is removed,
-        // we directly return buildFallbackResult to secure the matched lines.
         return buildFallbackResult(l1Score, l2Score, exactContributedLines, contributedLineIndices, lineMatches, details);
     }
 
@@ -245,10 +294,10 @@ public class SimilarityEngine {
         double combinedScore = weights.getWinnowing() * l1Score + weights.getLcs() * l2Score;
         MatchType matchType = MatchType.NONE;
 
-        // ── Ground Truth Floor ──
-        // Any precise copied lines (verified at line-level LCS) act as
-        // definitive evidence of AI contribution, regardless of overall chunk score.
-        if (exactContributedLines > 0) {
+        // Exact copied lines classify as FUZZY only after passing the
+        // minimum-evidence gate in evaluateChunk (details carry the weight).
+        double evidenceWeight = details.getOrDefault("evidenceWeight", 0.0);
+        if (exactContributedLines > 0 && evidenceWeight > 0) {
             matchType = MatchType.FUZZY;
         } else {
             if (combinedScore >= THRESHOLD_STRICT) matchType = MatchType.STRICT;
@@ -264,6 +313,14 @@ public class SimilarityEngine {
                 .contributedLineIndices(contributedLineIndices)
                 .lineMatches(lineMatches)
                 .build();
+    }
+
+    /** Winnowing fingerprints of already-normalized text, for caller-side caching. */
+    public java.util.Set<Long> fingerprintsOf(String normalizedText) {
+        if (normalizedText == null || normalizedText.length() < winnowingMinLength) {
+            return java.util.Collections.emptySet();
+        }
+        return winnowing.getFingerprints(normalizedText);
     }
 
     /**

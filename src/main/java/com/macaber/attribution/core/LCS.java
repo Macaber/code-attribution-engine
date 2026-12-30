@@ -4,7 +4,9 @@ import lombok.Getter;
 
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 
 /**
  * LCS (Longest Common Subsequence) Algorithm — Micro-level similarity measurement.
@@ -142,9 +144,9 @@ public class LCS {
      * Line-level LCS: treats each normalized line as an atomic comparison unit.
      * Returns the indices of `tgtLines` that were matched in the LCS.
      *
-     * Since line counts are typically 1-2 orders of magnitude smaller than token
-     * counts (hundreds of lines vs thousands of tokens), the DP matrix is very
-     * compact and no circuit breaker is needed.
+     * Small inputs use the exact DP matrix; inputs whose matrix would exceed
+     * {@code maxCells} use a sparse hash-index + LIS algorithm instead, so
+     * memory stays bounded no matter how large either side is.
      *
      * Aligned with TS: calculateTraceableLcsLines() in lcs.ts
      *
@@ -172,7 +174,16 @@ public class LCS {
         int m = refLines.size();
         int n = tgtLines.size();
 
-        // DP matrix (m+1) × (n+1). Line counts are small, so no circuit breaker needed.
+        // Circuit breaker: the full DP matrix is (m+1) x (n+1) ints. A
+        // 10k-line AI message against a 10k-line chunk would allocate
+        // ~400MB and OOM the worker. Above maxCells, switch to the sparse
+        // hash-index + LIS algorithm below, which is O(k log k) in the
+        // number of exact line collisions instead of O(m*n).
+        long cellCount = (long) m * (long) n;
+        if (cellCount > maxCells) {
+            return calculateSparseLineMatches(refLines, tgtLines);
+        }
+
         int[] dp = new int[(m + 1) * (n + 1)];
 
         // Fill DP
@@ -215,6 +226,98 @@ public class LCS {
         }
 
         Collections.reverse(matches);
+        return matches;
+    }
+
+    /**
+     * Sparse line LCS for large inputs.
+     *
+     * Builds a hash index of reference lines, expands each target line to
+     * its candidate reference positions (in descending order, so one target
+     * line can be used at most once), and computes a longest strictly
+     * increasing subsequence over those positions. That LIS is exactly an
+     * LCS of the two line sequences, without materialising the DP matrix.
+     *
+     * If duplicate boilerplate lines make the candidate expansion itself
+     * explode, falls back to a greedy in-order hash match, which is a valid
+     * (not necessarily longest) common subsequence and still O(m + n).
+     */
+    private List<LcsLineMatch> calculateSparseLineMatches(List<String> refLines, List<String> tgtLines) {
+        Map<String, List<Integer>> refIndex = new HashMap<>();
+        for (int i = 0; i < refLines.size(); i++) {
+            refIndex.computeIfAbsent(refLines.get(i), k -> new ArrayList<>()).add(i);
+        }
+
+        long candidatePairs = 0;
+        for (String tgt : tgtLines) {
+            List<Integer> positions = refIndex.get(tgt);
+            if (positions != null) candidatePairs += positions.size();
+            if (candidatePairs > maxCells) {
+                return calculateGreedyLineMatches(refIndex, tgtLines);
+            }
+        }
+
+        // Expand candidates: parallel arrays of (refIndex, tgtIndex)
+        int total = (int) candidatePairs;
+        int[] candRef = new int[total];
+        int[] candTgt = new int[total];
+        int p = 0;
+        for (int j = 0; j < tgtLines.size(); j++) {
+            List<Integer> positions = refIndex.get(tgtLines.get(j));
+            if (positions == null) continue;
+            for (int k = positions.size() - 1; k >= 0; k--) {
+                candRef[p] = positions.get(k);
+                candTgt[p] = j;
+                p++;
+            }
+        }
+
+        // Patience-sorting LIS with parent pointers
+        int[] tails = new int[total];       // candidate index ending best subseq of length i+1
+        int[] parent = new int[total];
+        int lisLen = 0;
+        for (int idx = 0; idx < total; idx++) {
+            int lo = 0, hi = lisLen;
+            while (lo < hi) {
+                int mid = (lo + hi) >>> 1;
+                if (candRef[tails[mid]] < candRef[idx]) lo = mid + 1;
+                else hi = mid;
+            }
+            parent[idx] = lo > 0 ? tails[lo - 1] : -1;
+            tails[lo] = idx;
+            if (lo == lisLen) lisLen++;
+        }
+
+        List<LcsLineMatch> matches = new ArrayList<>();
+        if (lisLen > 0) {
+            int idx = tails[lisLen - 1];
+            while (idx >= 0) {
+                matches.add(new LcsLineMatch(candRef[idx], candTgt[idx]));
+                idx = parent[idx];
+            }
+            Collections.reverse(matches);
+        }
+        return matches;
+    }
+
+    /** Greedy in-order hash match; bounded memory/time regardless of duplicates. */
+    private List<LcsLineMatch> calculateGreedyLineMatches(
+            Map<String, List<Integer>> refIndex, List<String> tgtLines) {
+        Map<String, Integer> cursor = new HashMap<>();
+        List<LcsLineMatch> matches = new ArrayList<>();
+        int lastRef = -1;
+        for (int j = 0; j < tgtLines.size(); j++) {
+            List<Integer> positions = refIndex.get(tgtLines.get(j));
+            if (positions == null) continue;
+            int c = cursor.getOrDefault(tgtLines.get(j), 0);
+            while (c < positions.size() && positions.get(c) <= lastRef) c++;
+            if (c < positions.size()) {
+                lastRef = positions.get(c);
+                matches.add(new LcsLineMatch(lastRef, j));
+                c++;
+            }
+            cursor.put(tgtLines.get(j), c);
+        }
         return matches;
     }
 

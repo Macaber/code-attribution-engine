@@ -21,6 +21,8 @@ import com.macaber.attribution.core.DiffParser;
 import com.macaber.attribution.core.SimilarityEngine;
 import com.macaber.attribution.core.EvaluationResult;
 import com.macaber.attribution.service.AiMessageService;
+import com.macaber.attribution.service.AttributionJobService;
+import com.macaber.attribution.entity.AttributionJob;
 import com.baomidou.mybatisplus.core.metadata.IPage;
 import com.macaber.attribution.dto.ChunkQueryResultDto;
 import com.fasterxml.jackson.core.type.TypeReference;
@@ -53,6 +55,7 @@ public class ReportController {
     private final SimilarityEngine similarityEngine;
     private final AiMessageService aiMessageService;
     private final ObjectMapper objectMapper;
+    private final AttributionJobService jobService;
 
 
     /**
@@ -364,20 +367,16 @@ public class ReportController {
                 .timeframeDays(timeframeDays)
                 .build();
 
-        try {
-            queueProducer.addJob(jobData);
-        } catch (RuntimeException e) {
-            log.error("[ReportController] Failed to enqueue recalculation for reportId: {}", id, e);
-            return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE).body(Map.of(
-                    "status", "error",
-                    "reportId", id,
-                    "error", "Failed to queue recalculation job",
-                    "message", e.getMessage() != null ? e.getMessage() : "queue unavailable"));
-        }
+        // Durable enqueue: generation bump + outbox row commit together;
+        // Redis is only a wakeup signal afterwards.
+        AttributionJob job = jobService.enqueueRecalculation(jobData);
+        queueProducer.signalWakeup();
 
         return ResponseEntity.accepted().body(Map.of(
                 "status", "accepted",
                 "reportId", id,
+                "generation", job.getGeneration(),
+                "jobId", job.getJobId(),
                 "message", "Recalculation job queued"
         ));
     }

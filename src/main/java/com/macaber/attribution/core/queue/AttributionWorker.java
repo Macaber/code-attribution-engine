@@ -8,18 +8,15 @@ import com.macaber.attribution.entity.AttributionReports;
 import com.macaber.attribution.service.AiMessageService;
 import com.macaber.attribution.service.AttributionReportsService;
 import com.macaber.attribution.service.AttributionChunkDetailService;
-import com.macaber.attribution.service.AttributionFailedJobService;
-import com.macaber.attribution.service.AttributionFileDetailService;
+import com.macaber.attribution.service.AttributionJobService;
 import com.macaber.attribution.entity.AttributionChunkDetail;
-import com.macaber.attribution.entity.AttributionFailedJob;
+import com.macaber.attribution.entity.AttributionJob;
 import com.macaber.attribution.dto.*;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import jakarta.annotation.PostConstruct;
 import jakarta.annotation.PreDestroy;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
-import org.redisson.api.RBlockingDeque;
-import org.redisson.api.RedissonClient;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
 
@@ -51,18 +48,17 @@ import org.springframework.scheduling.concurrent.CustomizableThreadFactory;
 @RequiredArgsConstructor
 public class AttributionWorker {
 
-    private final RedissonClient redissonClient;
     private final SimilarityEngine similarityEngine;
     private final AiMessageService aiMessageService;
     private final AttributionReportsService resultService;
     private final AttributionChunkDetailService chunkDetailService;
-    private final AttributionFailedJobService failedJobService;
     private final ObjectMapper objectMapper;
+    private final AttributionJobService jobService;
+    private final JobWakeupSignal wakeupSignal;
     private final DiffParser diffParser = new DiffParser();
     private final Normalizer normalizer = new Normalizer();
     private final PipelineConfig pipelineConfig;
 
-    private static final String QUEUE_NAME = "attribution-queue";
     private ExecutorService executorService;
     private volatile boolean isRunning = true;
 
@@ -88,81 +84,119 @@ public class AttributionWorker {
         for (int i = 0; i < threadCount; i++) {
             executorService.submit(this::processQueue);
         }
-        log.info("[Worker] AttributionWorker started with {} threads, listening on queue: {}", threadCount, QUEUE_NAME);
+        log.info("[Worker] AttributionWorker started with {} threads, claiming jobs from attribution_jobs", threadCount);
     }
 
+    /**
+     * Claim loop over the durable outbox table.
+     *
+     * Delivery is at-least-once: a job is claimed with a lease via CAS,
+     * acknowledged only after its results commit, retried with exponential
+     * backoff on failure, and reclaimed by another worker when a lease
+     * expires (crash/OOM/kill). Redis only wakes idle workers sooner;
+     * without it this loop still polls MySQL once per second.
+     */
     private void processQueue() {
-        RBlockingDeque<AttributionJobData> queue = redissonClient.getBlockingDeque(QUEUE_NAME);
+        String workerId = workerId();
         while (isRunning) {
-            AttributionJobData jobData = null;
+            Optional<AttributionJob> claimed;
             try {
-                // Blocks until a job is available
-                jobData = queue.poll(1, TimeUnit.SECONDS);
-                if (jobData != null) {
-                    try {
-                        processJob(jobData);
-                    } catch (Exception ex) {
-                        if (ex.getCause() instanceof InterruptedException || Thread.currentThread().isInterrupted()) {
-                            throw ex;
-                        }
-                        handleFailedJob(jobData, ex);
-                    }
-                    // Reset reference since job has been processed/handled
-                    jobData = null;
-                }
-            } catch (InterruptedException e) {
-                if (jobData != null) {
-                    try {
-                        // Put the in-flight job back to the front of the queue to prevent job loss
-                        queue.addFirst(jobData);
-                        log.info("[Worker] Rolled back in-flight job to Redis queue for mergeId: {}", jobData.getMergeId());
-                    } catch (Exception ex) {
-                        log.error("[Worker] Failed to roll back job to Redis queue for mergeId: {}", jobData.getMergeId(), ex);
-                        handleFailedJob(jobData, new Exception("Job lost due to thread interrupt/shutdown", e));
-                    }
-                }
-                Thread.currentThread().interrupt();
-                log.info("[Worker] AttributionWorker thread interrupted");
-                break;
+                claimed = jobService.claimNext(workerId);
             } catch (Exception e) {
-                if (Thread.currentThread().isInterrupted() || e.getCause() instanceof InterruptedException) {
-                    if (jobData != null) {
-                        try {
-                            queue.addFirst(jobData);
-                            log.info("[Worker] Rolled back in-flight job to Redis queue for mergeId: {}", jobData.getMergeId());
-                        } catch (Exception ex) {
-                            log.error("[Worker] Failed to roll back job to Redis queue for mergeId: {}", jobData.getMergeId(), ex);
-                            handleFailedJob(jobData, e);
-                        }
-                    }
-                    log.info("[Worker] AttributionWorker thread interrupted during exception");
-                    break;
-                }
-                log.error("[Worker] Error processing queue", e);
+                // DB unavailable etc.: back off instead of hot-looping.
+                log.error("[Worker] Failed to claim job, backing off", e);
+                sleepQuietly(2000);
+                continue;
             }
+
+            if (claimed.isPresent()) {
+                processClaimedJob(claimed.get(), workerId);
+                continue;
+            }
+
+            // Migration path: convert any pre-outbox Redis payloads into
+            // durable job rows so in-flight work survives the deploy.
+            AttributionJobData legacy = wakeupSignal.pollLegacyJob();
+            if (legacy != null) {
+                enqueueLegacyJob(legacy);
+                continue;
+            }
+
+            wakeupSignal.awaitSignal(1, TimeUnit.SECONDS);
         }
     }
 
-    private void handleFailedJob(AttributionJobData jobData, Exception ex) {
-        log.error("[Worker] Job failed for mergeId: {}", jobData.getMergeId(), ex);
+    private void processClaimedJob(AttributionJob job, String workerId) {
+        AttributionJobData jobData;
         try {
-            String jobDataJson = objectMapper.writeValueAsString(jobData);
-            AttributionFailedJob failedJob = AttributionFailedJob.builder()
-                    .mergeId(jobData.getMergeId())
-                    .repoName(jobData.getRepoName())
-                    .userId(jobData.getUserId())
-                    .sysCode(jobData.getSysCode() != null ? jobData.getSysCode() : "")
-                    .jobData(jobDataJson)
-                    .errorMessage(simplifyErrorMessage(ex))
-                    .errorStack(simplifyErrorStack(ex))
-                    .attemptCount(1)
-                    .status("pending")
-                    .createdAt(LocalDateTime.now())
-                    .updatedAt(LocalDateTime.now())
-                    .build();
-            failedJobService.save(failedJob);
+            jobData = objectMapper.readValue(job.getPayloadJson(), AttributionJobData.class);
         } catch (Exception e) {
-            log.error("[Worker] Failed to save error record for mergeId: {}", jobData.getMergeId(), e);
+            // Poison payload: retrying will never fix it, but markFailed
+            // still bounds attempts and dead-letters with a record.
+            jobService.markFailed(job, workerId, e);
+            return;
+        }
+        // The job row is authoritative for identity/generation.
+        jobData.setJobId(job.getJobId());
+        jobData.setGeneration(job.getGeneration());
+        jobData.setReportId(job.getReportId());
+
+        try {
+            boolean applied = processJob(jobData, job, workerId);
+            if (applied) {
+                jobService.markSucceeded(job, workerId);
+            } else {
+                // A newer generation superseded this job while it ran.
+                jobService.markSuperseded(job, workerId);
+            }
+        } catch (Exception ex) {
+            if (Thread.currentThread().isInterrupted()
+                    || ex.getCause() instanceof InterruptedException) {
+                // Shutdown mid-job: leave the lease to expire so another
+                // worker (or the next start) reclaims and retries the job.
+                log.info("[Worker] Interrupted during job {}; lease will expire for reclaim",
+                        job.getJobId());
+                Thread.currentThread().interrupt();
+                return;
+            }
+            jobService.markFailed(job, workerId, ex);
+        }
+    }
+
+    private void enqueueLegacyJob(AttributionJobData legacy) {
+        try {
+            if (legacy.getGeneration() == null && legacy.getReportId() != null) {
+                AttributionReports report = resultService.getById(legacy.getReportId());
+                if (report != null) {
+                    legacy.setGeneration(report.getGeneration() != null ? report.getGeneration() : 0);
+                }
+            }
+            if (legacy.getGeneration() == null) legacy.setGeneration(0);
+            String key = "legacy:" + legacy.getSysCode() + ":" + legacy.getMergeId()
+                    + ":" + legacy.getReportId() + ":" + legacy.getGeneration();
+            jobService.enqueue(legacy, key);
+            log.info("[Worker] Converted legacy Redis job for mergeId {} to outbox row",
+                    legacy.getMergeId());
+        } catch (Exception e) {
+            log.error("[Worker] Failed to convert legacy job for mergeId {}", legacy.getMergeId(), e);
+        }
+    }
+
+    private String workerId() {
+        String host;
+        try {
+            host = java.net.InetAddress.getLocalHost().getHostName();
+        } catch (Exception e) {
+            host = "unknown-host";
+        }
+        return host + "/" + ProcessHandle.current().pid() + "/" + Thread.currentThread().getName();
+    }
+
+    private void sleepQuietly(long millis) {
+        try {
+            Thread.sleep(millis);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
         }
     }
 
@@ -228,7 +262,7 @@ public class AttributionWorker {
     }
 
 
-    private void processJob(AttributionJobData jobData) {
+    private boolean processJob(AttributionJobData jobData, AttributionJob job, String workerId) {
         long startTime = System.currentTimeMillis();
         log.info("[Worker] Processing attribution job for mergeId: {}", jobData.getMergeId());
 
@@ -258,8 +292,7 @@ public class AttributionWorker {
             // Still write a terminal summary so the pre-created report is not left pending forever
             log.info("[Worker] No valid diff chunks found for mergeId: {} — saving empty summary", jobData.getMergeId());
             long elapsedMs = System.currentTimeMillis() - startTime;
-            saveSummary(Collections.emptyList(), jobData, elapsedMs);
-            return;
+            return saveSummary(Collections.emptyList(), jobData, elapsedMs, job, workerId);
         }
 
         // ── Step 2: Collect involved userIds from parsed chunks and fetch AI messages from DB ──
@@ -296,7 +329,7 @@ public class AttributionWorker {
         // ── Step 4: Summarize and Save to DB ──
         log.info("[Worker] Job {} — Saving summary and details to database...", jobData.getMergeId());
         long elapsedMs = System.currentTimeMillis() - startTime;
-        saveSummary(results, jobData, elapsedMs);
+        return saveSummary(results, jobData, elapsedMs, job, workerId);
     }
 
     /**
@@ -369,7 +402,12 @@ public class AttributionWorker {
             String normalizedContent = msg.getNormalizedContent() != null
                     ? msg.getNormalizedContent()
                     : lineMapping.getNormalizedText();
-            normalized.add(new NormalizedAiMessage(msg, normalizedContent, lineMapping));
+            Set<String> distinctiveLines = new HashSet<>();
+            for (String line : lineMapping.getNormalizedLines()) {
+                if (LineEvidence.isNonTrivial(line)) distinctiveLines.add(line);
+            }
+            normalized.add(new NormalizedAiMessage(msg, normalizedContent, lineMapping,
+                    similarityEngine.fingerprintsOf(normalizedContent), distinctiveLines));
         }
         return normalized;
     }
@@ -392,6 +430,12 @@ public class AttributionWorker {
 
         // PRE-CALCULATE chunk line mapping once per chunk to avoid repeating it for each AI message
         LineMapping chunkLineMapping = normalizer.normalizeToLines(chunk.getContent());
+        Set<Long> chunkFingerprints = similarityEngine.fingerprintsOf(chunkLineMapping.getNormalizedText());
+        if (chunkFingerprints == null) chunkFingerprints = Collections.emptySet();
+        List<String> chunkDistinctiveLines = new ArrayList<>();
+        for (String line : chunkLineMapping.getNormalizedLines()) {
+            if (LineEvidence.isNonTrivial(line)) chunkDistinctiveLines.add(line);
+        }
 
         // Get multi-message config
         double multiMsgThreshold = this.pipelineConfig.getMultiMessage().getThreshold();
@@ -414,6 +458,32 @@ public class AttributionWorker {
                 }
             }
 
+            // ── Candidate prefilter ──
+            // With up to 1000 AI messages per user, running the full
+            // pipeline (fingerprint containment + line LCS) against every
+            // message for every chunk is the dominant cost. A message can
+            // only contribute if it shares a distinctive exact line with
+            // the chunk, or shares enough fingerprints to plausibly reach
+            // STRICT/FUZZY despite rewrapping. Both probes are hash-set
+            // lookups against per-message caches built once per job.
+            if (!msg.distinctiveLines.isEmpty() || !msg.fingerprints.isEmpty()) {
+                boolean sharesDistinctiveLine = false;
+                for (String line : chunkDistinctiveLines) {
+                    if (msg.distinctiveLines.contains(line)) { sharesDistinctiveLine = true; break; }
+                }
+                if (!sharesDistinctiveLine) {
+                    double containment = 0.0;
+                    if (!chunkFingerprints.isEmpty() && !msg.fingerprints.isEmpty()) {
+                        int shared = 0;
+                        for (Long fp : chunkFingerprints) {
+                            if (msg.fingerprints.contains(fp)) shared++;
+                        }
+                        containment = (double) shared / chunkFingerprints.size();
+                    }
+                    if (containment < 0.30) continue;
+                }
+            }
+
             SimilarityEngine.EvaluationContext ctx = SimilarityEngine.EvaluationContext.builder()
                     .fileContent(chunk.getFileContent())
                     .filePath(chunk.getFilePath())
@@ -423,15 +493,13 @@ public class AttributionWorker {
                     .normalizedAi(msg.normalizedContent)
                     .aiLineMapping(msg.lineMapping)
                     .chunkLineMapping(chunkLineMapping)
+                    .aiFingerprints(msg.fingerprints.isEmpty() ? null : msg.fingerprints)
+                    .chunkFingerprints(chunkFingerprints.isEmpty() ? null : chunkFingerprints)
                     .build();
 
             EvaluationResult result = similarityEngine.evaluateChunk(
                     msg.original.getRawContent(), chunk.getContent(), ctx);
 
-            // Track best match (highest score)
-            if (bestCandidate == null || result.getScore() > bestCandidate.result.getScore()) {
-                bestCandidate = new CandidateMatch(msg.original.getMessageId(), result);
-            }
 
             // Collect all messages with >= threshold contribution (L2 score basis) and >= minLines exact contribution
             Double l2Score = result.getDetails().get("l2LcsScore");
@@ -446,26 +514,33 @@ public class AttributionWorker {
                 }
             }
 
-            if (result.getMatchType() != MatchType.NONE &&
+            double evidenceWeight = result.getDetails().getOrDefault("evidenceWeight", 0.0);
+            boolean qualified = result.getMatchType() != MatchType.NONE &&
                     (effectiveL2Score >= multiMsgThreshold ||
                             result.getExactContributedLines() >= multiMsgMinLines ||
-                            isSingleLineMatch)) {
-                candidates.add(new CandidateMatch(msg.original.getMessageId(), result));
+                            evidenceWeight >= pipelineConfig.getMinEvidenceWeight() ||
+                            isSingleLineMatch);
+            if (qualified) {
+                CandidateMatch candidate = new CandidateMatch(msg.original.getMessageId(), result);
+                candidates.add(candidate);
+                if (bestCandidate == null || result.getScore() > bestCandidate.result.getScore()) {
+                    bestCandidate = candidate;
+                }
             }
 
-            // Early exit: if L1 STRICT match found, this single message explains the whole chunk
-            if (result.getMatchType() == MatchType.STRICT) break;
-        }
-
-        // Ensure bestCandidate is ALWAYS in candidates if it's a valid match
-        if (bestCandidate != null && bestCandidate.result.getMatchType() != MatchType.NONE) {
-            final CandidateMatch bc = bestCandidate;
-            boolean alreadyInCandidates = candidates.stream()
-                    .anyMatch(c -> c.messageId.equals(bc.messageId));
-            if (!alreadyInCandidates) {
-                candidates.add(bestCandidate);
+            // No early exit on the first STRICT: a later message may explain
+            // the chunk better (more lines, higher evidence). Only stop when
+            // a STRICT match already covers every distinctive chunk line.
+            if (result.getMatchType() == MatchType.STRICT
+                    && !chunkDistinctiveLines.isEmpty()
+                    && result.getDetails().getOrDefault("matchedNonTrivialLines", 0.0)
+                            >= chunkDistinctiveLines.size()) {
+                break;
             }
         }
+        // NOTE: bestCandidate is deliberately NOT force-added to candidates.
+        // A message that fails the qualification thresholds above (e.g. one
+        // boilerplate line in a large chunk) must not drive attribution.
 
         // Sort candidates by the number of matched lines descending.
         // If the number of matched lines is the same, sort by score descending.
@@ -479,9 +554,8 @@ public class AttributionWorker {
         });
 
         // ── Greedy Set Cover / Deduplication ──
-        // Keep STRICT (or any non-NONE best) even when contributedLineIndices is empty.
-        // L1 fingerprint STRICT can legitimately have zero whole-line LCS hits (e.g. rewrapped lines).
-        CandidateMatch preFilterBest = bestCandidate;
+        // Keep STRICT even when contributedLineIndices is empty: fingerprint
+        // STRICT can legitimately have zero whole-line LCS hits (rewrapped lines).
         List<CandidateMatch> filteredCandidates = new ArrayList<>();
         List<CandidateMatch> emptyIndexStrict = new ArrayList<>();
         Set<Integer> mergedLineIndices = new HashSet<>();
@@ -523,13 +597,6 @@ public class AttributionWorker {
             }
         }
 
-        // Last resort: if set-cover emptied everything, restore pre-filter best when still a real match
-        if (bestCandidate == null && preFilterBest != null
-                && preFilterBest.result.getMatchType() != MatchType.NONE) {
-            bestCandidate = preFilterBest;
-            filteredCandidates.add(preFilterBest);
-        }
-
         // ── Build attribution from best match ──
         String attribution = bestCandidate != null
                 ? SimilarityEngine.matchTypeToAttribution(bestCandidate.result.getMatchType())
@@ -555,9 +622,17 @@ public class AttributionWorker {
 
         contributedLines = switch (attribution) {
             case "strict" ->
-                // For strict match (L1 Winnowing fast-pass), we consider the entire chunk's valid lines as AI generated.
-                // It bypassed L2 LCS line tracing, so unionContributedLines might undercount due to thresholding.
-                    chunk.getNonBlankLineCount() > 0 ? chunk.getNonBlankLineCount() : totalLines;
+                // STRICT means fingerprint containment >= fastPass, not that
+                // literally every line came from AI. Estimate from the
+                // containment score, floored by the exact traced lines and
+                // capped at the chunk's non-blank line count.
+                    Math.min(
+                            chunk.getNonBlankLineCount() > 0 ? chunk.getNonBlankLineCount() : totalLines,
+                            Math.max(
+                                    unionContributedLines,
+                                    Math.round((chunk.getNonBlankLineCount() > 0
+                                            ? chunk.getNonBlankLineCount() : totalLines)
+                                            * bestCandidate.result.getScore())));
             case "fuzzy" ->
                 // Fuzzy relies purely on exact traced lines (now union-merged)
                     unionContributedLines;
@@ -609,7 +684,8 @@ public class AttributionWorker {
      * Summarize results and save to DB.
      * Aligned with TS: summarize() in attribution.worker.ts
      */
-    private void saveSummary(List<MatchResult> results, AttributionJobData jobData, long elapsedMs) {
+    private boolean saveSummary(List<MatchResult> results, AttributionJobData jobData, long elapsedMs,
+                              AttributionJob job, String workerId) {
         double totalAiContributedLines = results.stream()
                 .mapToDouble(MatchResult::getContributedLines).sum();
 
@@ -714,11 +790,19 @@ public class AttributionWorker {
             chunkDetails.add(detail);
         }
 
-        // Save report summary, clear old chunk details and batch insert new chunk details in a single database transaction
-        resultService.saveReportWithChunkDetails(resultRecord, chunkDetails);
+        // Extend the lease before the write so a long pipeline run is not
+        // reclaimed by another worker mid-save.
+        if (job != null) {
+            jobService.extendLease(job, workerId);
+        }
+        // Generation-guarded save: stale jobs discard their results instead
+        // of overwriting a newer generation's report/chunk details.
+        boolean applied = resultService.saveReportWithChunkDetails(
+                resultRecord, chunkDetails, jobData.getGeneration());
 
-        log.info("[Worker] Finished processing job for mergeId: {}. AI Contributed Lines: {}, Ratio: {}",
-                jobData.getMergeId(), totalAiContributedLines, ratio);
+        log.info("[Worker] Finished processing job for mergeId: {}. AI Contributed Lines: {}, Ratio: {}, applied: {}",
+                jobData.getMergeId(), totalAiContributedLines, ratio, applied);
+        return applied;
     }
 
     @PreDestroy
@@ -764,11 +848,22 @@ public class AttributionWorker {
         final AiMessageDto original;
         final String normalizedContent;
         final LineMapping lineMapping;
+        /** Cached Winnowing fingerprints, computed once per job. */
+        final Set<Long> fingerprints;
+        /** Cached set of distinctive (non-boilerplate) normalized lines. */
+        final Set<String> distinctiveLines;
 
         NormalizedAiMessage(AiMessageDto original, String normalizedContent, LineMapping lineMapping) {
+            this(original, normalizedContent, lineMapping, Collections.emptySet(), Collections.emptySet());
+        }
+
+        NormalizedAiMessage(AiMessageDto original, String normalizedContent, LineMapping lineMapping,
+                            Set<Long> fingerprints, Set<String> distinctiveLines) {
             this.original = original;
             this.normalizedContent = normalizedContent;
             this.lineMapping = lineMapping;
+            this.fingerprints = fingerprints != null ? fingerprints : Collections.emptySet();
+            this.distinctiveLines = distinctiveLines != null ? distinctiveLines : Collections.emptySet();
         }
     }
 

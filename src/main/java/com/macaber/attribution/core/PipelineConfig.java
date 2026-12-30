@@ -16,6 +16,12 @@ public class PipelineConfig {
     public static class L1Config {
         private double fastPass = 0.90;
         private double fastFail = 0.15;
+        /** STRICT requires at least this many normalized characters in the chunk. */
+        private int strictMinNormalizedLength = 40;
+        /** STRICT requires at least this many distinct Winnowing fingerprints. */
+        private int strictMinFingerprints = 3;
+        /** STRICT requires at least this many non-boilerplate lines in the chunk. */
+        private int strictMinNonTrivialLines = 2;
     }
     @Data
     public class L2Config {
@@ -73,6 +79,15 @@ public class PipelineConfig {
     /** Per-line match threshold to count a line as AI contributed */
     private double perLineMatchThreshold = 0.70;
     private MultiMessageConfig multiMessage = new MultiMessageConfig();
+
+    /**
+     * Minimum summed {@link LineEvidence} weight of matched lines before a
+     * chunk may be classified as AI-contributed. Prevents a single
+     * boilerplate line (brace, import, {@code return null;}, getter
+     * signature) from counting as attribution evidence.
+     */
+    @Value("${attribution.evidence.min-weight:1.0}")
+    private double minEvidenceWeight = 1.0;
 
     @Value("${attribution.l2.filter-trivial.enabled:false}")
     private boolean filterTrivialEnabled = false;
