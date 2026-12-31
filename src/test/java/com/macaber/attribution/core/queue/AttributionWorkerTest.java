@@ -121,13 +121,13 @@ class AttributionWorkerTest {
     @Test
     void testProcessChunk_SingleLineThresholdMatch() {
         // Setup mocks
-        org.redisson.api.RedissonClient redissonClient = org.mockito.Mockito.mock(org.redisson.api.RedissonClient.class);
         SimilarityEngine similarityEngine = org.mockito.Mockito.mock(SimilarityEngine.class);
         com.macaber.attribution.service.AiMessageService aiMessageService = org.mockito.Mockito.mock(com.macaber.attribution.service.AiMessageService.class);
         com.macaber.attribution.service.AttributionReportsService resultService = org.mockito.Mockito.mock(com.macaber.attribution.service.AttributionReportsService.class);
         com.macaber.attribution.service.AttributionChunkDetailService chunkDetailService = org.mockito.Mockito.mock(com.macaber.attribution.service.AttributionChunkDetailService.class);
-        com.macaber.attribution.service.AttributionFailedJobService failedJobService = org.mockito.Mockito.mock(com.macaber.attribution.service.AttributionFailedJobService.class);
         com.fasterxml.jackson.databind.ObjectMapper objectMapper = org.mockito.Mockito.mock(com.fasterxml.jackson.databind.ObjectMapper.class);
+        com.macaber.attribution.service.AttributionJobService jobService = org.mockito.Mockito.mock(com.macaber.attribution.service.AttributionJobService.class);
+        JobWakeupSignal wakeupSignal = org.mockito.Mockito.mock(JobWakeupSignal.class);
         
         PipelineConfig pipelineConfig = org.mockito.Mockito.mock(PipelineConfig.class);
         PipelineConfig.MultiMessageConfig multiMessageConfig = org.mockito.Mockito.mock(PipelineConfig.MultiMessageConfig.class);
@@ -137,8 +137,8 @@ class AttributionWorkerTest {
         org.mockito.Mockito.when(pipelineConfig.getSingleLineThreshold()).thenReturn(20);
 
         AttributionWorker worker = new AttributionWorker(
-                redissonClient, similarityEngine, aiMessageService, resultService,
-                chunkDetailService, failedJobService, objectMapper, pipelineConfig
+                similarityEngine, aiMessageService, resultService,
+                chunkDetailService, objectMapper, jobService, wakeupSignal, pipelineConfig
         );
 
         // Build 1-line chunk with length >= 20
@@ -190,7 +190,6 @@ class AttributionWorkerTest {
 
     @Test
     void testProcessChunk_StrictWithEmptyLineIndices_IsNotDropped() {
-        org.redisson.api.RedissonClient redissonClient = org.mockito.Mockito.mock(org.redisson.api.RedissonClient.class);
         SimilarityEngine similarityEngine = org.mockito.Mockito.mock(SimilarityEngine.class);
         com.macaber.attribution.service.AiMessageService aiMessageService =
                 org.mockito.Mockito.mock(com.macaber.attribution.service.AiMessageService.class);
@@ -198,10 +197,11 @@ class AttributionWorkerTest {
                 org.mockito.Mockito.mock(com.macaber.attribution.service.AttributionReportsService.class);
         com.macaber.attribution.service.AttributionChunkDetailService chunkDetailService =
                 org.mockito.Mockito.mock(com.macaber.attribution.service.AttributionChunkDetailService.class);
-        com.macaber.attribution.service.AttributionFailedJobService failedJobService =
-                org.mockito.Mockito.mock(com.macaber.attribution.service.AttributionFailedJobService.class);
         com.fasterxml.jackson.databind.ObjectMapper objectMapper =
                 org.mockito.Mockito.mock(com.fasterxml.jackson.databind.ObjectMapper.class);
+        com.macaber.attribution.service.AttributionJobService jobService =
+                org.mockito.Mockito.mock(com.macaber.attribution.service.AttributionJobService.class);
+        JobWakeupSignal wakeupSignal = org.mockito.Mockito.mock(JobWakeupSignal.class);
 
         PipelineConfig pipelineConfig = org.mockito.Mockito.mock(PipelineConfig.class);
         PipelineConfig.MultiMessageConfig multiMessageConfig =
@@ -212,8 +212,8 @@ class AttributionWorkerTest {
         org.mockito.Mockito.when(pipelineConfig.getSingleLineThreshold()).thenReturn(20);
 
         AttributionWorker worker = new AttributionWorker(
-                redissonClient, similarityEngine, aiMessageService, resultService,
-                chunkDetailService, failedJobService, objectMapper, pipelineConfig
+                similarityEngine, aiMessageService, resultService,
+                chunkDetailService, objectMapper, jobService, wakeupSignal, pipelineConfig
         );
 
         // Two non-blank lines (rewrapped total expression — LCS may miss whole lines)
@@ -274,7 +274,7 @@ class AttributionWorkerTest {
         com.fasterxml.jackson.databind.ObjectMapper objectMapper = new com.fasterxml.jackson.databind.ObjectMapper();
 
         AttributionWorker worker = new AttributionWorker(
-                null, null, aiMessageService, null, null, null, objectMapper, null
+                null, aiMessageService, null, null, objectMapper, null, null, null
         );
 
         com.macaber.attribution.entity.AiMessage msg1 = new com.macaber.attribution.entity.AiMessage();
@@ -318,7 +318,7 @@ class AttributionWorkerTest {
         com.macaber.attribution.service.AiMessageService aiMessageService =
                 org.mockito.Mockito.mock(com.macaber.attribution.service.AiMessageService.class);
         AttributionWorker worker = new AttributionWorker(
-                null, null, aiMessageService, null, null, null, new com.fasterxml.jackson.databind.ObjectMapper(), null
+                null, aiMessageService, null, null, new com.fasterxml.jackson.databind.ObjectMapper(), null, null, null
         );
 
         assertTrue(worker.fetchAiMessages(null, 30).isEmpty());

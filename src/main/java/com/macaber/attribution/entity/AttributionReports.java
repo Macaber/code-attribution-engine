@@ -81,4 +81,23 @@ public class AttributionReports {
 
     @TableField("created_at")
     private LocalDateTime createdAt;
+
+    /** pending / running / succeeded / failed / skipped */
+    @TableField("status")
+    private String status;
+
+    /**
+     * Monotonic version of the report inputs. Every accepted webhook with
+     * changed payload and every explicit recalculation increments it; only
+     * the job carrying the current generation may write results (CAS).
+     */
+    @TableField("generation")
+    private Integer generation;
+
+    /** SHA-256 of the last accepted webhook payload, for idempotent retries. */
+    @TableField("payload_hash")
+    private String payloadHash;
+
+    @TableField("updated_at")
+    private LocalDateTime updatedAt;
 }

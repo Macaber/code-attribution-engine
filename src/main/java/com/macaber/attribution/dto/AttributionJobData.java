@@ -19,6 +19,11 @@ public class AttributionJobData implements Serializable {
 
     private String mergeId;
     private Long reportId;
+    /** Outbox job identity (UUID), set when the job row is created. */
+    private String jobId;
+    /** Report generation this job may write results for. */
+    private Integer generation;
+    private String idempotencyKey;
     private String repoName;
     private String userId;
     private String sysCode;

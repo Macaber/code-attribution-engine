@@ -17,13 +17,64 @@ class SimilarityEngineTest {
 
     @Test
     void testEvaluateChunk_IdenticalCode_ReturnsStrictL1() {
-        String code = "function add(a, b) {\n  return a + b;\n}";
+        // Large enough to pass the STRICT gate (length/fingerprints/lines).
+        String code = "function calculateInvoiceTotal(items, taxRate) {\n"
+                + "  const subtotal = items.reduce((sum, item) => sum + item.price * item.quantity, 0);\n"
+                + "  return subtotal * (1 + taxRate);\n"
+                + "}";
         EvaluationResult result = engine.evaluateChunk(code, code, null);
 
         assertEquals(MatchType.STRICT, result.getMatchType());
         assertEquals(PipelineLevel.L1, result.getLevel());
         assertTrue(result.getScore() >= 0.90);
         assertTrue(result.getDetails().containsKey("l1WinnowingScore"));
+    }
+
+    @Test
+    void testEvaluateChunk_SmallIdenticalChunk_NotStrict() {
+        // 3-line chunk: fingerprint containment is 1.0 but there is too
+        // little material for STRICT; it must classify as FUZZY at most.
+        String code = "function add(a, b) {\n  return a + b;\n}";
+        EvaluationResult result = engine.evaluateChunk(code, code, null);
+
+        assertNotEquals(MatchType.STRICT, result.getMatchType());
+        assertEquals(MatchType.FUZZY, result.getMatchType());
+    }
+
+    @Test
+    void testEvaluateChunk_SingleBoilerplateLineInLargeChunk_ReturnsNone() {
+        String aiCode = "import java.util.List;\nreturn null;\n}";
+        String userCode = "public class OrderService {\n"
+                + "    private final OrderRepository repository;\n"
+                + "    public Order findById(Long id) {\n"
+                + "        return null;\n"
+                + "    }\n"
+                + "}";
+        EvaluationResult result = engine.evaluateChunk(aiCode, userCode, null);
+
+        assertEquals(MatchType.NONE, result.getMatchType(),
+                "one boilerplate line must not count as AI contribution");
+        assertEquals(0, result.getExactContributedLines());
+    }
+
+    @Test
+    void testEvaluateChunk_SingleImportLine_ReturnsNone() {
+        String aiCode = "import java.util.List;\nimport java.util.Map;";
+        String userCode = "import java.util.List;\npublic class Foo {\n    private String name;\n}";
+        EvaluationResult result = engine.evaluateChunk(aiCode, userCode, null);
+
+        assertEquals(MatchType.NONE, result.getMatchType());
+    }
+
+    @Test
+    void testEvaluateChunk_SingleLongDistinctiveLine_Counts() {
+        String line = "return orderRepository.findByCustomerIdAndStatus(customerId, OrderStatus.PAID);";
+        String aiCode = "public List<Order> paidOrders(Long customerId) {\n    " + line + "\n}";
+        String userCode = "class Report {\n    void run() {\n        " + line + "\n    }\n}";
+        EvaluationResult result = engine.evaluateChunk(aiCode, userCode, null);
+
+        assertNotEquals(MatchType.NONE, result.getMatchType());
+        assertTrue(result.getExactContributedLines() >= 1);
     }
 
     @Test
@@ -79,12 +130,12 @@ class SimilarityEngineTest {
 
     @Test
     void testEvaluateChunk_ShortIdentical_BypassesL1ReturnsFuzzyL2() {
-        // "x++" is 3 chars, below default k=5
+        // "x++" is 3 chars: identical, but far too little evidence to
+        // attribute. Boilerplate-scale matches must not count.
         EvaluationResult result = engine.evaluateChunk("x++", "x++", null);
 
-        assertTrue(result.getScore() >= 0.80);
-        assertNotEquals(MatchType.NONE, result.getMatchType());
-        assertTrue(result.getDetails().containsKey("l2LcsScore"));
+        assertEquals(MatchType.NONE, result.getMatchType());
+        assertEquals(0, result.getExactContributedLines());
     }
 
     @Test
@@ -181,47 +232,28 @@ class SimilarityEngineTest {
 
     @Test
     void testEvaluateChunk_TrivialLineFilter() {
-        PipelineConfig config = new PipelineConfig();
-        // Enable filter and configure trivial lines
-        config.getL2().setFilterTrivialEnabled(true);
-        config.getL2().setTrivialLines(java.util.Arrays.asList("{", "}", "<div>"));
-        
-        SimilarityEngine customEngine = new SimilarityEngine(null, null, null, config);
+        // Boilerplate-only matches never count, regardless of the legacy
+        // trivial-filter toggle: the evidence gate supersedes it.
+        for (boolean filterEnabled : new boolean[]{true, false}) {
+            PipelineConfig config = new PipelineConfig();
+            config.getL2().setFilterTrivialEnabled(filterEnabled);
+            config.getL2().setTrivialLines(java.util.Arrays.asList("{", "}", "<div>"));
+            SimilarityEngine customEngine = new SimilarityEngine(null, null, null, config);
 
-        // Scenario 1: Chunk analyzed lines > 1, matches exactly 1 line which is "{" (trivial)
-        // Short texts bypass L1 to prevent L1 fast-fail.
-        String aiCode = "{\n  y";
-        String userCode = "{\n  x";
-        
-        EvaluationResult result1 = customEngine.evaluateChunk(aiCode, userCode, null);
-        assertEquals(MatchType.NONE, result1.getMatchType());
-        assertEquals(0, result1.getExactContributedLines());
-        
-        // Scenario 2: Same scenario, but filter is disabled
-        config.getL2().setFilterTrivialEnabled(false);
-        EvaluationResult result2 = customEngine.evaluateChunk(aiCode, userCode, null);
-        assertNotEquals(MatchType.NONE, result2.getMatchType());
-        assertEquals(1, result2.getExactContributedLines()); // matches "{"
-        
-        // Scenario 3: Filter enabled, chunk has only 1 line, matches "{"
-        config.getL2().setFilterTrivialEnabled(true);
-        EvaluationResult result3 = customEngine.evaluateChunk("{\n  y", "{", null);
-        assertNotEquals(MatchType.NONE, result3.getMatchType());
-        assertEquals(1, result3.getExactContributedLines());
-        
-        // Scenario 4: Filter enabled, chunk analyzed lines > 1, matches exactly 1 line which is NOT trivial (e.g. "a")
-        String aiCode4 = "a\n  y";
-        String userCode4 = "a\n  x";
-        EvaluationResult result4 = customEngine.evaluateChunk(aiCode4, userCode4, null);
-        assertNotEquals(MatchType.NONE, result4.getMatchType());
-        assertEquals(1, result4.getExactContributedLines());
-        
-        // Scenario 5: Filter enabled, chunk analyzed lines > 1, matches 2 trivial lines ("{" and "}")
-        String aiCode5 = "{\n  }\n  y";
-        String userCode5 = "{\n  }\n  x";
-        EvaluationResult result5 = customEngine.evaluateChunk(aiCode5, userCode5, null);
-        assertNotEquals(MatchType.NONE, result5.getMatchType());
-        assertEquals(2, result5.getExactContributedLines());
+            assertEquals(MatchType.NONE,
+                    customEngine.evaluateChunk("{\n  y", "{\n  x", null).getMatchType());
+            assertEquals(MatchType.NONE,
+                    customEngine.evaluateChunk("{\n  y", "{", null).getMatchType());
+            assertEquals(MatchType.NONE,
+                    customEngine.evaluateChunk("a\n  y", "a\n  x", null).getMatchType());
+            assertEquals(MatchType.NONE,
+                    customEngine.evaluateChunk("{\n  }\n  y", "{\n  }\n  x", null).getMatchType());
+        }
+
+        // Distinctive multi-line matches still count.
+        String aiCode = "const total = price * quantity;\nreturn total * discountRate;";
+        String userCode = "const total = price * quantity;\nreturn total * discountRate;";
+        assertNotEquals(MatchType.NONE, engine.evaluateChunk(aiCode, userCode, null).getMatchType());
     }
 
     @Test
